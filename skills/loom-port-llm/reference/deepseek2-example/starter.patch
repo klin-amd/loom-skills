@@ -647,29 +647,35 @@
  
  
  def pen_space(ind):
-@@ -6066,6 +6300,9 @@
+@@ -6081,6 +6315,9 @@
  
  from gen_gemm import HELPER as GEMM_HELPER   # noqa: E402  formats without a 128/256-row kernel of their own
  GEMM_M256 = os.environ.get("GEMM_M256", "1") not in ("", "0", "false", "no")
 +# GEMM_M128_N=768,...: output widths that keep the 128-row tiles at any token count (a narrow GEMM such as the shared
 +# expert's gate/up, 768 x 2, gives a 2k-token epoch only 12 x 9 256-row workgroups for 40 CUs)
 +M128_N = set(x for x in os.environ.get("GEMM_M128_N", "").split(",") if x)
- 
- 
- def linear(fmt, x, s, w, wsize, y, k, n, kval, mode="store", gemm_only=False, width=None):
-@@ -6091,10 +6328,11 @@
+ # GEMM_BF16_F16 (choice prefill.gemm.bf16_f16): the prefill GEMMs of a BF16 matrix read an F16 copy made at load (weight policy
+ # key "<key>#f16", g_prep_bf16_f16) through the F16 kernels, so the tile loop loads the F16 values instead of converting
+ # bf16 -> f32 -> f16 at every tile visit. The copy holds what that conversion yields (the same vector.fptrunc), so the GEMM
+@@ -6176,16 +6413,17 @@
      x16 = {"%h": "%h16", "%o": "%o16", "%f": "%f16"}.get(x, x + "16")   # f16 copy of the activation (GEMM input)
      args = args.replace(f", {x}, {s},", f", {x16}, {s},")
      iq = ACT_Q8 and fmt in IQ_FMTS and kval // 32 <= 1024   # wider K (mv_wide: DFlash feature projections) stays f32
 -    if iq:   # int8 copy (g_quant_q8, launched beside the g_row_scale_f16 that makes x16): see quant_wiring()
 +    if iq and not MV_QIN:   # int8 copy (g_quant_q8, launched beside the g_row_scale_f16 that makes x16): see quant_wiring()
          mv_args = mv_args.replace(f", %zero_i32, {x},", f", %zero_i32, {x16}q,")
-     m128 = f"kernel.launch @g_gemm_{fmt}_{mode}_m128[%t, {n}]({args}) : [index, index]({types})"
--    if GEMM_M256 and fmt not in GEMM_HELPER:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
+     gfmt, gargs = gemm_fmt(fmt), args
+     if gfmt != fmt:   # the F16 copies (<w>_f16c: f16_copy_params() declares them beside <w>)
+         assert "f16" not in GEMM_HELPER, "GEMM_BF16_F16 needs the 128/256-row F16 kernels: set GEMM_F16_NATIVE=1"
+         for v in (w if mode == "swiglu" else (w,)):
+             assert f", {v}," in gargs, f"GEMM_BF16_F16: weight {v} is not a GEMM argument"
+             gargs = gargs.replace(f", {v},", f", {v}_f16c,")
+     m128 = f"kernel.launch @g_gemm_{gfmt}_{mode}_m128[%t, {n}]({gargs}) : [index, index]({types})"
+-    if GEMM_M256 and gfmt not in GEMM_HELPER:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
 +    nv0 = width if width is not None else int(n) if str(n).isdigit() else NVAL.get(n)
-+    if GEMM_M256 and fmt not in GEMM_HELPER and str(nv0) not in M128_N:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
++    if GEMM_M256 and gfmt not in GEMM_HELPER and str(nv0) not in M128_N:   # 256-row tiles: half the weight dequant per MMA (gen_gemm.gemm_big256)
          m128 = f"""scf.if %huge {{
-           kernel.launch @g_gemm_{fmt}_{mode}_m256[%t, {n}]({args}) : [index, index]({types})
+           kernel.launch @g_gemm_{gfmt}_{mode}_m256[%t, {n}]({gargs}) : [index, index]({types})
          }} else {{
 @@ -6445,7 +6683,7 @@
      scf.yield %v : vector<32xf32>
@@ -2421,8 +2427,8 @@
      cfg["layer_heads"] = layer_heads[:L]
      print(f"query heads per layer: {sorted(set(layer_heads))}")
  if arch not in ("llama", "mistral", "granite", "qwen2", "qwen3", "qwen35", "qwen3next", "gemma3", "gemma4", "phi3",
--                "qwen3moe", "qwen35moe", "gpt-oss", "spark2_5", "mellum", "laguna"):
-+                "qwen3moe", "qwen35moe", "gpt-oss", "spark2_5", "mellum", "laguna", "deepseek2"):
+-                "qwen3moe", "qwen35moe", "gpt-oss", "spark2_5", "mellum", "laguna", "minicpm5_moe"):
++                "qwen3moe", "qwen35moe", "gpt-oss", "spark2_5", "mellum", "laguna", "minicpm5_moe", "deepseek2"):
      print(f"WARNING: arch {arch!r} is unknown to the starter: rope_type '{cfg['rope_type']}' is a guess (neox pairs d/d+D/2, "
            "norm pairs 2d/2d+1; llama4-style models are norm). Check llama.cpp's src/models/<arch>.cpp (LLAMA_ROPE_TYPE_*) "
            "before trusting a golden FAIL or PASS")
@@ -2535,7 +2541,7 @@
  # attention projection biases (cfg "attn_bias", qwen2): g_qk_rope_store adds them to q/k/v before the norm and RoPE
  BIAS = cfg.get("attn_bias") or []
  BW = {"q": QH * D, "k": KVH * D, "v": KVH * D}
-@@ -4483,6 +4498,10 @@
+@@ -4501,6 +4516,10 @@
      cases += [invariance_case(s, st) for s in ((0, 1) if WIN else (0,)) for st in (5, 0, 'zero')]
      cases += [order_case(s) for s in ((0, 1) if WIN else (0,))]
  
@@ -2546,10 +2552,10 @@
  # 6. MoE (gen_moe.py) on real tensors, one layer per expert-down format: the decode chain (router -> top-k ->
  # gate/up -> down -> combine, plus the prefill router with padding tokens) and the prefill chain (prefill router ->
  # bucket by expert -> grouped WMMA gate/up GEMM -> tile row scale -> grouped down GEMM -> combine of the sorted rows),
-@@ -4525,7 +4544,9 @@
-             wts = wts / np.maximum(wts.sum(-1, keepdims=True), 6.103515625e-05)
-         wts = wts * M.get("scale", 1.0)
-         ss = np.sort(sel, -1)[:, ::-1]
+@@ -4550,7 +4569,9 @@
+             gaps = -np.diff(ss[:, :KU + 1], axis=1)
+             safe = gaps.min(axis=1) > 4 * np.spacing(np.abs(ss[:, 0].astype(np.float32)))
+             return ids, wts, np.where(safe, gaps[:, -1], 0.0)
 -        rel = (ss[:, KU - 1] - ss[:, KU]) / np.maximum(np.abs(ss[:, KU - 1]), 1e-30)   # k-th vs (k+1)-th, relative
 +        # k-th vs (k+1)-th, relative; sigmoid gating: relative to the sigmoid's range (1), not to the selection bias it rides on
 +        # (JoyAI-LLM-Flash / DeepSeek-V3 exp_probs_b ~25.5: no random row had a 0.2 % gap of the biased score)
@@ -2557,7 +2563,7 @@
          return ids, wts, rel
      def clear_tokens(t):
          """t random rows whose k-th and (k+1)-th scores differ by > 0.2 %: f32 kernels pick the same experts as the
-@@ -4567,7 +4588,7 @@
+@@ -4592,7 +4613,7 @@
          fu = T[b + UN].tensor_type.name.lower(); gun = (fg if fg == fu else f"{fg}_{fu}") + ("_fused" if FUSED else "")   # gate+up formats (gen_moe)
          if (fd, gun) in done: continue
          done.add((fd, gun))
@@ -2566,7 +2572,7 @@
                and H // 32 <= 1024 and FE // 32 <= 1024 and not EB)   # gen_llm.moe_iq
          # gen_llm.moe_iq also needs the router input as the experts' input (gemma4's experts read %h2): the package says which it built
          MQ = MQ and (_pkg_llm_text() is None or f'"g_moe_gu_{gun}_q8_k{H}_' in _pkg_llm_text())
-@@ -4654,10 +4675,24 @@
+@@ -4680,10 +4701,24 @@
          SGA, SGT = ("%sg, ", f"tensor<{t}xf32>, ") if SHG else ("", "")
          GUB, GUBT = (", %bg, %bu", f", tensor<{E_ * FE}xf32>, tensor<{E_ * FE}xf32>") if EB else ("", "")
          DNB, DNBT = (", %bd", f", tensor<{E_ * H}xf32>") if EB else ("", "")
@@ -2591,7 +2597,7 @@
          save(tag + "_info", info_l); save(tag + "_ids_l", np.where(np.arange(t)[:, None] >= 4, 0, ids).astype(np.int32))
          save(tag + "_wts_l", np.where(np.arange(t)[:, None] >= 4, 0, wts).astype(np.float32))
          cases.append(f"""check.case public @moe_chain_{li} {{
-@@ -4675,7 +4710,7 @@
+@@ -4701,7 +4736,7 @@
    kernel.launch @g_moe_route_tr_live[%t](%t, %h, %wr, %b, %ids_l, %wts_l, %info_l) : [index](index, tensor<{t}x{H}xf32>, {wr_t}, tensor<{E_}xf32>, tensor<{t}x{KU}xi32>, tensor<{t}x{KU}xf32>, tensor<{t}x4xi32>)
    check.expect.equal actual(%ids_l) expected(%eids_l) : tensor<{t}x{KU}xi32>
    check.expect.close actual(%wts_l) expected(%ewts_l) atol(1.0e-5) rtol(1.0e-4) nan(different) : tensor<{t}x{KU}xf32>
@@ -2600,7 +2606,7 @@
    kernel.launch @g_moe_combine[%t](%t, %ys, %wts, {SGA}%y) : [index](index, tensor<{t * KU}x{H}xf32>, tensor<{t}x{KU}xf32>, {SGT}tensor<{t}x{H}xf32>)
    check.expect.equal actual(%ids) expected(%eids) : tensor<{t}x{KU}xi32>
    check.expect.equal actual(%ids_tr) expected(%eids) : tensor<{t}x{KU}xi32>
-@@ -4776,12 +4811,12 @@
+@@ -4802,12 +4837,12 @@
    %act16 = check.generate.fill value(0.0) : tensor<{mr}x{FE}xf16>
    %ys_sorted = check.generate.fill value(0.0) : tensor<{mr}x{H}xf32>
    kernel.launch @g_row_scale_f16[%t](%t, %nH, %h, %s_h, %h16) : [index](index, index, tensor<{t}x{H}xf32>, tensor<{t}x2xf32>, tensor<{t}x{H}xf16>)
@@ -2615,7 +2621,7 @@
    check.expect.equal actual(%ids) expected(%eids) : tensor<{t}x{KU}xi32>
    check.expect.close actual(%wts) expected({EW}) atol(1.0e-5) rtol(1.0e-4) nan(different) : tensor<{t}x{KU}xf32>
    check.expect.close actual(%y) expected(%ey) atol({0.05 * routed_scale["_p"]:.3g}) rtol(5.0e-2) nan(different) : tensor<{t}x{H}xf32>
-@@ -5008,8 +5043,9 @@
+@@ -5035,8 +5070,9 @@
          for r in np.flatnonzero(live):
              e = tile_exp[tile_of[r]]
              ys_ref[r] = (wds[e] @ a16[r].astype(np.float64)) * sr[r, 1].astype(np.float64)
@@ -2626,7 +2632,7 @@
              save(tg + n, a)
          for n, a in [("_wg", raw(b + "ffn_gate_exps.weight")), ("_wu", raw(b + "ffn_up_exps.weight")), ("_wd", raw(b + "ffn_down_exps.weight"))]:
              save(tg + n, a)
-@@ -5029,13 +5065,13 @@
+@@ -5056,13 +5092,13 @@
    %eact = check.file.read.npy path("{tg}_act.npy") : tensor<{mr}x{FE7}xf32>
    %a16 = check.file.read.npy path("{tg}_a16.npy") : tensor<{mr}x{FE7}xf16>
    %sr = check.file.read.npy path("{tg}_sr.npy") : tensor<{mr}x2xf32>
@@ -2644,7 +2650,7 @@
    check.return
  }}
  """)
-@@ -5842,7 +5878,7 @@
+@@ -5871,7 +5907,7 @@
  
      def rule(n):
          return iq_r(n, K, tg, sw) if q8 else pick_r(n, K, tg)
