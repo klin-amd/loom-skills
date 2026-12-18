@@ -1,8 +1,12 @@
 """MiniCPM5 routing bounds and exact Jinja tool-call spellings."""
 import importlib.util
 import json
-from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 
 STARTER = Path(__file__).resolve().parents[1] / "skills/loom-port-llm/starter"
@@ -40,3 +44,54 @@ class MiniCPM5(unittest.TestCase):
             self.assertEqual(probe.render_call(chat, {"name": "lookup", "arguments": args}), expected)
         self.assertEqual(probe.render_call(chat, {"name": "ping", "arguments": {}}),
                          '<function name="ping"></function>')
+
+    @unittest.skipUnless(importlib.util.find_spec("gguf"), "requires gguf")
+    def test_minicpm5_routing_metadata(self):
+        import gguf
+        import numpy as np
+
+        # The converter may omit the gating key. An explicit GGUF value wins.
+        with tempfile.TemporaryDirectory() as work:
+            src, dst = Path(work) / "test.gguf", Path(work) / "cfg.json"
+            for gating in (None, 1, 2):
+                w = gguf.GGUFWriter(src, "minicpm5_moe")
+                for key, value in {"embedding_length": 32, "feed_forward_length": 32, "block_count": 1,
+                                   "attention.head_count": 1, "attention.head_count_kv": 1, "context_length": 64,
+                                   "expert_count": 2, "expert_used_count": 1, "expert_feed_forward_length": 32}.items():
+                    w.add_uint32("minicpm5_moe." + key, value)
+                if gating is not None:
+                    w.add_uint32("minicpm5_moe.expert_gating_func", gating)
+                w.add_tensor("token_embd.weight", np.zeros((8, 32), np.float32))
+                w.add_tensor("blk.0.attn_q.weight", np.zeros((32, 32), np.float32))
+                for part in ("gate", "up", "down"):
+                    w.add_tensor(f"blk.0.ffn_{part}_exps.weight", np.zeros((2, 32, 32), np.uint16),
+                                 raw_dtype=gguf.GGMLQuantizationType.BF16)
+                w.write_header_to_file()
+                w.write_kv_data_to_file()
+                w.write_tensors_to_file()
+                w.close()
+                subprocess.check_output([sys.executable, STARTER / "inspect_gguf.py", src, dst])
+                moe = json.loads(dst.read_text())["moe"]
+                self.assertEqual(moe["gating"], 2 if gating is None else gating)
+                self.assertTrue(moe["norm_weights"])
+
+    @unittest.skipUnless(os.getenv("MINICPM5_TEST_URL") and os.getenv("MINICPM5_TEST_PKG"),
+                         "requires a served MiniCPM5 text package")
+    def test_served_nested_history(self):
+        """Compare the controller to the GGUF template under both client encodings."""
+        sys.path.insert(0, str(STARTER.parents[1] / "loom-benchmark/scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        from agent_golden import Package, TOOLS, post
+
+        pkg = Package(os.environ["MINICPM5_TEST_PKG"])
+        for value in ("a\bcd\f", "a\tb\nc\r", "O'Reilly 東京", "a'\"b", "a\\b", "a<&\nb"):
+            for ascii_only in (False, True):
+                with self.subTest(value=value, ascii_only=ascii_only):
+                    args = json.dumps({"city": "Zürich", "tags": [{"k": value}]}, ensure_ascii=ascii_only)
+                    call = {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": args}}
+                    msgs = [{"role": "user", "content": "Weather?"},
+                            {"role": "assistant", "content": "", "tool_calls": [call]},
+                            {"role": "tool", "tool_call_id": "call_0", "content": "18 C"}]
+                    body = dict(model=pkg.model_id, messages=msgs, tools=TOOLS, chat_template_kwargs={"enable_thinking": False})
+                    count = post(os.environ["MINICPM5_TEST_URL"], body, "/v1/chat/completions/input_tokens", ascii=ascii_only)
+                    self.assertEqual(count["input_tokens"], len(pkg.ids(pkg.render_messages(msgs, TOOLS, False))))
