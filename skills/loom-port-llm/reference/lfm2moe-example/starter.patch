@@ -379,7 +379,7 @@
  RD = cfg.get("rope_dims") or D
  qn = deq(f"blk.{A0}.attn_q_norm.weight") if cfg["qk_norm"] else np.ones(D, np.float32)
  kn = deq(f"blk.{A0}.attn_k_norm.weight") if cfg["qk_norm"] else np.ones(D, np.float32)
-@@ -4483,408 +4483,103 @@
+@@ -4501,441 +4501,103 @@
      cases += [invariance_case(s, st) for s in ((0, 1) if WIN else (0,)) for st in (5, 0, 'zero')]
      cases += [order_case(s) for s in ((0, 1) if WIN else (0,))]
  
@@ -479,6 +479,13 @@
 -            wts = wts / np.maximum(wts.sum(-1, keepdims=True), 6.103515625e-05)
 -        wts = wts * M.get("scale", 1.0)
 -        ss = np.sort(sel, -1)[:, ::-1]
+-        if M["gating"] == 2 and M["probs_bias"] and KU == 16:
+-            # MiniCPM5 adds a large common offset (~255) for selection only.
+-            # Compare gaps on the unit sigmoid scale. Also avoid f32 ties
+-            # anywhere in the ordered winners. Never change the reference.
+-            gaps = -np.diff(ss[:, :KU + 1], axis=1)
+-            safe = gaps.min(axis=1) > 4 * np.spacing(np.abs(ss[:, 0].astype(np.float32)))
+-            return ids, wts, np.where(safe, gaps[:, -1], 0.0)
 -        rel = (ss[:, KU - 1] - ss[:, KU]) / np.maximum(np.abs(ss[:, KU - 1]), 1e-30)   # k-th vs (k+1)-th, relative
 -        return ids, wts, rel
 -    def clear_tokens(t):
@@ -566,9 +573,34 @@
 -                         ("_sg", sgv.astype(np.float32))] + ([("_wts_s", wts_s.astype(np.float32))] if DSC else []):
 -                save(tag + sfx + n, a)
 -            routed_scale[sfx] = float(np.abs(yref).mean())
--            print(f"moe test layer {li}{sfx}: t={t} ids[0] {ids[0].tolist()} min relative score gap k/k+1 {rel.min():.3g}")
+-            metric = "selection margin" if KU == 16 else "relative score gap"
+-            print(f"moe test layer {li}{sfx}: t={t} ids[0] {ids[0].tolist()} min {metric} k/k+1 {rel.min():.3g}")
 -            return ids, wts
 -        wr_t, wsg_t = ty(wr_raw), (ty(wsg_raw) if SHG else "")
+-        if KU == 16 and len(done) == 1:
+-            # Equal logits isolate the selection bias. Exercise the cutoff well inside
+-            # the random fixture's exclusion band, on both sides of rank 16.
+-            edge = 255.0 - np.arange(E_, dtype=np.float32) / 128
+-            edge[KU] = edge[KU - 1] - 8 * np.spacing(edge[KU - 1])
+-            edge_ids, _, _ = route_ref(np.zeros((1, H)), Wr, edge)
+-            save("cutoff_ids", edge_ids)
+-            for suffix in ("", "_negcontrol"):
+-                if suffix:   # Change the winner without changing the expected IDs.
+-                    edge[[KU - 1, KU]] = edge[[KU, KU - 1]]
+-                save("cutoff_bias" + suffix, edge)
+-                cases.append(f"""check.case public @moe_top16_cutoff{suffix} {{
+-  %t = check.literal value(1) : index
+-  %h = check.generate.fill value(0.0) : tensor<1x{H}xf32>
+-  %wr = check.file.read.npy path("{tag}_wr.npy") : {wr_t}
+-  %b = check.file.read.npy path("cutoff_bias{suffix}.npy") : tensor<{E_}xf32>
+-  %ids = check.generate.fill value(0) : tensor<1x{KU}xi32>
+-  %wts = check.generate.fill value(0.0) : tensor<1x{KU}xf32>
+-  %expected = check.file.read.npy path("cutoff_ids.npy") : tensor<1x{KU}xi32>
+-  kernel.launch @g_moe_route[%t](%t, %h, %wr, %b, %ids, %wts) : [index](index, tensor<1x{H}xf32>, {wr_t}, tensor<{E_}xf32>, tensor<1x{KU}xi32>, tensor<1x{KU}xf32>)
+-  check.expect.equal actual(%ids) expected(%expected) : tensor<1x{KU}xi32>
+-  check.return
+-}}
+-""")
 -        gt, dt_ = ty(raw(b + GN)), ty(raw(b + "ffn_down_exps.weight"))
 -        ut = ty(raw(b + UN))
 -        EW = "%ewts_s" if DSC else "%ewts"   # the routed weights after wsc
@@ -845,7 +877,8 @@
 -}}
 -""")
 -    # g_moe_combine_sorted alone: padding tokens (every pos -1) and single dead assignments read no expert row
--    t, cr = 37, 512
+-    t = 37
+-    cr = max(512, ((t * KU + 127) // 128) * 128)
 -    c_pos = rng.permutation(cr)[:t * KU].astype(np.int32).reshape(t, KU); c_pos[[0, 9]] = -1; c_pos[12, KU - 1] = -1
 -    c_w, c_sg = rng.random((t, KU)).astype(np.float32), rng.random(t).astype(np.float32)
 -    c_ys, c_y0 = rng.standard_normal((cr, H)).astype(np.float32), rng.standard_normal((t, H)).astype(np.float32)
