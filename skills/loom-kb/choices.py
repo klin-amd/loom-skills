@@ -203,6 +203,8 @@ CHOICE("decode.attn.full_blocks", "bool", False, "ATTN_FULL_BLOCKS", per_target=
 CHOICE("decode.attn.unroll", "int", 16, "ATTN_UNROLL", kit_legacy={"deepseek2": 4}, doc="Keys per decode-attention block.", **_DA)
 CHOICE("decode.attn.butterfly", "bool", True, "ATTN_BFLY", doc="A block's key scores in one butterfly all-reduce.", **_DA)
 CHOICE("decode.attn.paged", "bool", True, "ATTN_PAGED", doc="16-aligned key blocks, one page lookup each.", **_DA)
+CHOICE("decode.attn.mask_values", "bool", False, "ATTN_MASK_VALUES",
+       doc="Zero masked V lanes before the paged hd128 split attention accumulation.", **_DA)
 CHOICE("decode.attn.ilp", "int", 1, "ATTN_ILP", doc="Independent softmax chains per block (2, 4: no gain on Qwen3.8-27B at 32k).", **_DA)
 CHOICE("decode.attn.kv_once", "bool", True, "ATTN_GQA", rows=["decode_32k", "decode_2k"],
        kernels=["g_attention_split"], from_pr="gqa_split",

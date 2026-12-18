@@ -9,5 +9,22 @@
  "facets": [
   "moe"
  ],
- "choices": []
+ "choices": [
+  {
+   "when": {
+    "slug": "minicpm5-15b-a2.5b-bf16-r9700",
+    "devices": ["radeon-r9700"],
+    "hidden": 2048,
+    "heads": 32,
+    "head_dim": 128,
+    "kv_heads": 2,
+    "not_facets": ["drafted"],
+    "quant": ["bf16"]
+   },
+   "set": {
+    "decode.attn.mask_values": true
+   },
+   "evidence": "MiniCPM5-15B-A2.5B BF16, R9700, Loom 0.3.0, context 4096, prefill 256: injecting NaNs in masked V lanes collapsed 12/12 greedy replies without the value mask and 0/12 with it."
+  }
+ ]
 }
