@@ -16,3 +16,19 @@ SPEC=off VISION=0 CONTEXT_LENGTH=4096 STOP_AFTER=build \
 ```
 
 Serve $WORK/pkg/model.json with the memory budget printed by the build. Use the same GGUF for the llama.cpp reference in the full loom-benchmark gates. This Q4_K_M recipe keeps the default MoE prefill capacity. Size prefill and the KV pool separately for other weight formats.
+
+## BF16 on Radeon AI PRO R9700
+
+Use the BF16 expert loader and a config inspected from MiniCPM5-15B-A2.5B BF16.
+Reserve the slug below for the BF16 checkpoint with F32 auxiliary tensors.
+The quant selector checks for the presence of BF16, so give mixed quantizations their own slug.
+Run from the model work directory with the starter path in `KIT` and the tools Python in `T`.
+
+```bash
+"$T" -I "$KIT/build.py" cfg.json pkg --tokenizer tok/tokenizer.json \
+  --model-id minicpm5-15b --draft none --context 4096 --pool 8192 --prefill 256 --memory-gib 32 \
+  --devices radeon-r9700 --slug minicpm5-15b-a2.5b-bf16-r9700
+```
+
+This selects `decode.attn.mask_values` so masked V entries cannot propagate NaNs through zero-weight products.
+Check the resolved choice in `pkg/llm_config.json`. Repeat short and long prompts and inspect visible replies even when the token count matches.

@@ -3874,7 +3874,7 @@ def gqa_split(text, P, S, twin=False):
       %vc{i} = buffer.view %arena[%vo{i}] : buffer -> view<{KVH}x32x4xf16>
       %vh{i} = vector.load %vc{i}[%kv_head, %lane, %c0] : view<{KVH}x32x4xf16> -> vector<4xf16>
       %k{i} = vector.extf %kh{i} : vector<4xf16> to vector<4xf32>
-      %v{i} = vector.extf %vh{i} : vector<4xf16> to vector<4xf32>""")
+      {split_value(i, True)}""")
     yields = []
     for h in range(G):
         for i in range(U):
@@ -4061,6 +4061,16 @@ def attention_twin(dec, S):
 SPLIT_LAYER_MAX = max(51, L - 1) if gen_draft.enabled() and gen_draft.DRAFT.get("kind") == "assist" else 51
 
 
+def split_value(i, paged):
+    # A page can contain unwritten slots. A zero probability still propagates
+    # NaN through the FMA. Select a finite operand using the score's predicate.
+    load = f"vector.extf %vh{i} : vector<4xf16> to vector<4xf32>"
+    if paged and D == 128 and os.environ.get("ATTN_MASK_VALUES") == "1":
+        return (f"%vraw{i} = {load}\n"
+                f"      %v{i} = scf.select %ok{i}, %vraw{i}, %zero4 : vector<4xf32>")
+    return f"%v{i} = {load}"
+
+
 def attention_text(S, P, twin=False):
     """Split-K causal GQA attention: workgroup (token, KV head, split) of 16
     waves, wave w = query head 16*kv + w, lane l = dims 4l..4l+3. Sliding
@@ -4088,7 +4098,7 @@ def attention_text(S, P, twin=False):
       %vo{i} = index.add %ko{i}, %plane_stride : offset
       %vc{i} = buffer.view %arena[%vo{i}] : buffer -> view<{KVH}x32x4xf16>
       %vh{i} = vector.load %vc{i}[%kv_head, %lane, %c0] : view<{KVH}x32x4xf16> -> vector<4xf16>
-      %v{i} = vector.extf %vh{i} : vector<4xf16> to vector<4xf32>""")
+      {split_value(i, pa)}""")
     ab = attn_rules.butterfly(U)
     for i in range(U):
         body.append(f"""      %prod{i} = vector.mulf %q4, %k{i} : vector<4xf32>
