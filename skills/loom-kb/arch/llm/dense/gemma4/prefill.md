@@ -60,3 +60,28 @@ DFlash is an additional consumer of non-output rows: Bolt captures target featur
 - E4B stays out of the default scope: one of five strict concurrent-output trials diverged on Strix (the later diagnostic passed, but candidate and ungated programs were byte-identical, so it identified no fix). Keep its canonical 1024-token chunk and 31 GB nightly budget until strict consistency is resolved.
 - E2B stays out too: R9700 strict same-job comparisons fail on both base and candidate, and an ungated assistant candidate still fails all five trials with the same prompt 0/token 6 divergence (removing the occupancy gate is not a fix). Keep its canonical 1024-token chunk, R9700 4096-token execution override and 16 GB nightly budget.
 - E2B/E4B pruning is experimental opt-in only: `PRUNE_SHARED=1` with `--prefill 2048`.
+
+## Gemma 4 12B IT BF16 on R9700: long-prompt latency
+
+For a single text stream near 2k input tokens, compare a 2048-token prefill chunk and row-first
+GEMM traversal against the 1024-token chunk with the original traversal. Restrict the traversal
+experiment to BF16 output widths 15360 and 3840. A 2138-token input still needs two chunks at
+2048, down from three. Keep the 12B Q4_K_M DFlash preset separate.
+
+On Linux, SDK 0.3.0, one R9700 32 GB, BF16 GGUF, no drafter, context 4096, KV pool 6144,
+four rows and a 32,000,000,000-byte server budget, build a second package with
+`GEMM_M256_ORDER_FMTS=bf16 GEMM_M256_ORDER=15360:rf,3840:rf` in the build environment and
+`--prefill 2048`. Compare both packages with thinking off, empty prefix caches and 64 generated
+tokens. Check first nonempty content and the complete stream separately.
+
+| Input and concurrency | First content, ms (base → candidate) | E2E, ms (base → candidate) |
+|---|---:|---:|
+| 45 tokens, one stream | 50.54 → 50.67 | 2543.73 → 2545.88 |
+| 2138 tokens, one stream | 605.39 → 584.51 | 3161.59 → 3142.66 |
+| 45 tokens, four streams, per request | 75.18 → 76.69 | 2649.07 → 2655.86 |
+
+These are medians of six session medians per build, in three ABBA blocks. The combined change
+saved 3.45% to first content and 0.60% to completion on the long prompt. It cost about 0.8 GiB
+more workspace and increased four-stream first-content latency in all six sessions. Measure the
+two knobs independently before attributing the gain. Keep the default for mixed traffic. Both
+builds passed all six applicable gates and agreed on all 1172 ARC-Challenge answers.
