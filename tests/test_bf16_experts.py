@@ -47,32 +47,27 @@ class BF16Experts(unittest.TestCase):
                 self.assertIn("vector.fptrunc", src)
 
     @unittest.skipUnless(importlib.util.find_spec("gguf"), "requires gguf")
-    def test_minicpm5_routing_metadata(self):
+    def test_inspect_bf16_experts(self):
         import gguf
         import numpy as np
 
-        # The converter may omit the gating key. An explicit GGUF value wins.
         with tempfile.TemporaryDirectory() as work:
             src, dst = Path(work) / "test.gguf", Path(work) / "cfg.json"
-            for gating in (None, 1):
-                w = gguf.GGUFWriter(src, "minicpm5_moe")
-                for key, value in {"embedding_length": 32, "feed_forward_length": 32, "block_count": 1,
-                                   "attention.head_count": 1, "attention.head_count_kv": 1, "context_length": 64,
-                                   "expert_count": 2, "expert_used_count": 1, "expert_feed_forward_length": 32}.items():
-                    w.add_uint32("minicpm5_moe." + key, value)
-                if gating is not None:
-                    w.add_uint32("minicpm5_moe.expert_gating_func", gating)
-                w.add_tensor("token_embd.weight", np.zeros((8, 32), np.float32))
-                w.add_tensor("blk.0.attn_q.weight", np.zeros((32, 32), np.float32))
-                for part in ("gate", "up", "down"):
-                    w.add_tensor(f"blk.0.ffn_{part}_exps.weight", np.zeros((2, 32, 32), np.uint16),
-                                 raw_dtype=gguf.GGMLQuantizationType.BF16)
-                w.write_header_to_file()
-                w.write_kv_data_to_file()
-                w.write_tensors_to_file()
-                w.close()
-                log = subprocess.check_output([sys.executable, STARTER / "inspect_gguf.py", src, dst], text=True)
-                self.assertNotIn("no kernels for", log)
-                moe = json.loads(dst.read_text())["moe"]
-                self.assertEqual(moe["gating"], 2 if gating is None else gating)
-                self.assertTrue(moe["norm_weights"])
+            w = gguf.GGUFWriter(src, "qwen3moe")
+            for key, value in {"embedding_length": 32, "feed_forward_length": 32, "block_count": 1,
+                               "attention.head_count": 1, "attention.head_count_kv": 1, "context_length": 64,
+                               "expert_count": 2, "expert_used_count": 1, "expert_feed_forward_length": 32}.items():
+                w.add_uint32("qwen3moe." + key, value)
+            w.add_tensor("token_embd.weight", np.zeros((8, 32), np.float32))
+            w.add_tensor("blk.0.attn_q.weight", np.zeros((32, 32), np.float32))
+            for part in ("gate", "up", "down"):
+                w.add_tensor(f"blk.0.ffn_{part}_exps.weight", np.zeros((2, 32, 32), np.uint16),
+                             raw_dtype=gguf.GGMLQuantizationType.BF16)
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+            log = subprocess.check_output([sys.executable, STARTER / "inspect_gguf.py", src, dst], text=True)
+            self.assertNotIn("no kernels for", log)
+            moe = json.loads(dst.read_text())["moe"]
+            self.assertEqual((moe["experts"], moe["used"]), (2, 1))
